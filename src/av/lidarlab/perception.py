@@ -107,8 +107,50 @@ def dbscan(xyz, mask, eps=0.5, min_pts=4, min_cluster=5):
     fewer than ``min_cluster`` points. Neighbour search: ``Grid2D(xs, ys, cell=eps)`` and
     ``radius_padded(eps)`` (see nn.py), or ``scipy.spatial.cKDTree.query_ball_point``.
     """
-    # TODO 3: write your code here (see README).
-    raise NotImplementedError("TODO 3")
+    p = np.asarray(xyz, np.float32).reshape(-1, 3).astype(np.float64)
+    n = len(p)
+    m = np.asarray(mask, bool)
+    sel = np.nonzero(m)[0]
+    label = np.full(n, -1, np.int64)
+    k_sel = len(sel)
+    if k_sel == 0:
+        return _finalize(label, min_cluster)
+
+    xs = p[sel, 0]
+    ys = p[sel, 1]
+    grid = Grid2D(xs, ys, cell=eps)
+    if grid.tree is not None:
+        neighbours = grid.tree.query_ball_point(np.column_stack((xs, ys)), eps)
+        is_core = [len(v) >= min_pts for v in neighbours]
+    else:
+        idx, ok = grid.radius_padded(eps)
+        counts = ok.sum(axis=1)
+        is_core = (counts >= min_pts).tolist()
+        neighbours = [idx[i, ok[i]].tolist() for i in range(k_sel)]
+
+    sub_lab = [-2] * k_sel  # -2: unvisited, -1: noise, >= 0: cluster id
+    cid = 0
+    for i in range(k_sel):
+        if sub_lab[i] != -2:
+            continue
+        if not is_core[i]:
+            sub_lab[i] = -1
+            continue
+        sub_lab[i] = cid
+        queue = [i]
+        head = 0
+        while head < len(queue):
+            u = queue[head]
+            head += 1
+            for q in neighbours[u]:
+                if sub_lab[q] < 0:
+                    sub_lab[q] = cid
+                    if is_core[q]:
+                        queue.append(q)
+        cid += 1
+
+    label[sel] = np.asarray(sub_lab, dtype=np.int64)
+    return _finalize(label, min_cluster)
 
 
 def fit_lshape(xs, ys, step=math.pi / 180, criterion="closeness", d0=0.01):
@@ -126,8 +168,56 @@ def fit_lshape(xs, ys, step=math.pi / 180, criterion="closeness", d0=0.01):
     Returns:
         ``{x, y, len, wid, yaw, score}`` (floats).
     """
-    # TODO 4: write your code here (see README).
-    raise NotImplementedError("TODO 4")
+    xs = np.asarray(xs, dtype=np.float64).ravel()
+    ys = np.asarray(ys, dtype=np.float64).ravel()
+    n = max(1, int(round((math.pi / 2) / step)))
+    thetas = np.arange(n, dtype=np.float64) * step
+    cs = np.cos(thetas)
+    ss = np.sin(thetas)
+
+    c1 = cs[:, None] * xs[None, :] + ss[:, None] * ys[None, :]
+    c2 = -ss[:, None] * xs[None, :] + cs[:, None] * ys[None, :]
+    c1_min = c1.min(axis=1)
+    c1_max = c1.max(axis=1)
+    c2_min = c2.min(axis=1)
+    c2_max = c2.max(axis=1)
+
+    if criterion == "closeness":
+        d1 = np.minimum(c1_max[:, None] - c1, c1 - c1_min[:, None])
+        d2 = np.minimum(c2_max[:, None] - c2, c2 - c2_min[:, None])
+        d = np.maximum(np.minimum(d1, d2), d0)
+        scores = (1.0 / d).sum(axis=1)
+    elif criterion == "area":
+        scores = -((c1_max - c1_min) * (c2_max - c2_min))
+    elif criterion == "variance":
+        d1 = np.minimum(c1_max[:, None] - c1, c1 - c1_min[:, None])
+        d2 = np.minimum(c2_max[:, None] - c2, c2 - c2_min[:, None])
+        scores = np.empty(n, dtype=np.float64)
+        for k in range(n):
+            m1 = d1[k] < d2[k]
+            v1 = float(np.var(d1[k, m1])) if m1.any() else 0.0
+            v2 = float(np.var(d2[k, ~m1])) if (~m1).any() else 0.0
+            scores[k] = -(v1 + v2)
+    else:
+        raise ValueError(f"unknown L-shape criterion: {criterion}")
+
+    k = int(np.argmax(scores))
+    theta = float(thetas[k])
+    c, s = float(cs[k]), float(ss[k])
+    e1_ext = float(c1_max[k] - c1_min[k])
+    e2_ext = float(c2_max[k] - c2_min[k])
+    m1 = 0.5 * float(c1_min[k] + c1_max[k])
+    m2 = 0.5 * float(c2_min[k] + c2_max[k])
+    x = c * m1 - s * m2
+    y = s * m1 + c * m2
+
+    length, width, yaw = e1_ext, e2_ext, theta
+    if e2_ext > e1_ext:
+        length, width = e2_ext, e1_ext
+        yaw = theta + math.pi / 2
+    if yaw > math.pi / 2:
+        yaw -= math.pi
+    return {"x": float(x), "y": float(y), "len": float(length), "wid": float(width), "yaw": float(yaw), "score": float(scores[k])}
 
 
 def fit_aabb(xs, ys):
@@ -159,8 +249,32 @@ def _clip(subject, clip):
     intersection point whenever a polygon edge crosses the clip edge. Returns the list of
     vertices of the intersection (may be empty).
     """
-    # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+    out = list(subject)
+    m = len(clip)
+    if not out or m < 3:
+        return []
+    for i in range(m):
+        ax, ay = clip[i]
+        bx, by = clip[(i + 1) % m]
+        ex, ey = bx - ax, by - ay
+        nxt = []
+        s = out[-1]
+        ds = ex * (s[1] - ay) - ey * (s[0] - ax)
+        for e in out:
+            de = ex * (e[1] - ay) - ey * (e[0] - ax)
+            if de >= 0.0:
+                if ds < 0.0:
+                    t = ds / (ds - de)
+                    nxt.append((s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1])))
+                nxt.append(e)
+            elif ds >= 0.0:
+                t = ds / (ds - de)
+                nxt.append((s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1])))
+            s, ds = e, de
+        if not nxt:
+            return []
+        out = nxt
+    return out
 
 
 def iou_bev(a, b) -> float:
@@ -170,8 +284,25 @@ def iou_bev(a, b) -> float:
     shoelace formula (0 if fewer than 3 vertices); ``IoU = inter / (area_a + area_b - inter)``.
     Optional speed-up: return 0 early when the centres are far apart.
     """
-    # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+    area_a = float(a["len"]) * float(a["wid"])
+    area_b = float(b["len"]) * float(b["wid"])
+    if area_a <= 0.0 or area_b <= 0.0:
+        return 0.0
+    ra = 0.5 * math.hypot(a["len"], a["wid"])
+    rb = 0.5 * math.hypot(b["len"], b["wid"])
+    if math.hypot(a["x"] - b["x"], a["y"] - b["y"]) >= ra + rb:
+        return 0.0
+    poly = _clip(bev_corners(a), bev_corners(b))
+    if len(poly) < 3:
+        return 0.0
+    s = 0.0
+    x0, y0 = poly[-1]
+    for x1, y1 in poly:
+        s += x0 * y1 - x1 * y0
+        x0, y0 = x1, y1
+    inter = 0.5 * abs(s)
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0.0 else 0.0
 
 
 def points_in_box(xyz, b, margin=0.0):
@@ -293,8 +424,46 @@ def evaluate_detections(dets, gts, max_dist=2.0, min_iou=0.0, max_range=math.inf
     Returns:
         ``{"tp", "fp", "fn", "precision", "recall", "mean_iou"}``.
     """
-    # TODO 6: write your code here (see README).
-    raise NotImplementedError("TODO 6")
+    D = [i for i, d in enumerate(dets) if math.hypot(d["x"], d["y"]) <= max_range]
+    G = [j for j, g in enumerate(gts) if math.hypot(g["x"], g["y"]) <= max_range]
+
+    cost = []
+    for di in D:
+        d = dets[di]
+        row = []
+        for gj in G:
+            g = gts[gj]
+            dist = math.hypot(d["x"] - g["x"], d["y"] - g["y"])
+            if dist > max_dist:
+                row.append(math.inf)
+            elif min_iou > 0.0 and iou_bev(d, g) < min_iou:
+                row.append(math.inf)
+            else:
+                row.append(dist)
+        cost.append(row)
+
+    pairs = hungarian(cost)["pairs"]
+    matched_d = set()
+    matched_g = set()
+    tp = []
+    for r, c in pairs:
+        di, gj = D[r], G[c]
+        matched_d.add(di)
+        matched_g.add(gj)
+        tp.append({
+            "det": di,
+            "gt": gj,
+            "iou": float(iou_bev(dets[di], gts[gj])),
+            "dist": float(cost[r][c]),
+        })
+    fp = [di for di in D if di not in matched_d]
+    fn = [gj for gj in G if gj not in matched_g]
+
+    n_tp, n_fp, n_fn = len(tp), len(fp), len(fn)
+    precision = float(n_tp / (n_tp + n_fp)) if (n_tp + n_fp) > 0 else 0.0
+    recall = float(n_tp / (n_tp + n_fn)) if (n_tp + n_fn) > 0 else 0.0
+    mean_iou = float(sum(m["iou"] for m in tp) / n_tp) if n_tp > 0 else 0.0
+    return {"tp": tp, "fp": fp, "fn": fn, "precision": precision, "recall": recall, "mean_iou": mean_iou}
 
 
 def visible_labels(xyz, labels, min_points=5):
